@@ -1,0 +1,22 @@
+# Dashboards provisionados para Grafana
+# Los dashboards oficiales de CrowdSec se deben descargar e importar manualmente
+# desde: https://github.com/crowdsecurity/grafana-dashboards
+#
+# Instrucciones:
+# 1. Descargar los dashboards desde:
+#    https://github.com/crowdsecurity/grafana-dashboards/tree/master/dashboards_v5
+# 2. Colocar los archivos .json en esta carpeta
+# 3. Reiniciar Grafana
+
+apiVersion: 1
+
+providers:
+  - name: 'CrowdSec Dashboards'
+    orgId: 1
+    folder: 'CrowdSec'
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 10
+    allowUiUpdates: true
+    options:
+      path: /etc/grafana/provisioning/dashboards

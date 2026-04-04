@@ -1,0 +1,32 @@
+# Configuración de Prometheus para scrapear métricas de CrowdSec
+# https://prometheus.io/docs/prometheus/latest/configuration/configuration/
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+# Alertmanager configuration (opcional)
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: []
+
+# Load rules once and periodically evaluate them
+rule_files: []
+
+# Scrape configurations
+scrape_configs:
+  # Prometheus itself
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:9090']
+
+  # CrowdSec Security Engine
+  # Métricas expuestas en el puerto 6060
+  - job_name: 'crowdsec'
+    static_configs:
+      - targets: ['crowdsec:6060']
+        labels:
+          machine: 'dokploy-server'
+    metrics_path: /metrics
+    scrape_interval: 15s

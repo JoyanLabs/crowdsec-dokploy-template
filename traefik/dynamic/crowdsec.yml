@@ -1,0 +1,69 @@
+# Configuración del middleware CrowdSec para Traefik
+# https://plugins.traefik.io/plugins/6335346ca4caa9ddeffda116/crowdsec-bouncer-traefik-plugin
+
+http:
+  middlewares:
+    crowdsec:
+      plugin:
+        bouncer:
+          # Habilitar el plugin
+          enabled: true
+          
+          # Modo de operación
+          # - none: Sin caché (alta latencia, solo testing)
+          # - live: Caché local con consulta bajo demanda
+          # - stream: Sincroniza caché cada 60s (RECOMENDADO para producción)
+          # - alone: Usa CAPI pública sin CrowdSec local
+          # - appsec: Solo WAF, sin reputación de IP
+          crowdsecMode: stream
+          
+          # Configuración del LAPI (Local API)
+          # El hostname 'crowdsec' se resuelve vía la red Docker dokploy-network
+          crowdsecLapiHost: crowdsec:8080
+          crowdsecLapiScheme: http
+          
+          # API Key del bouncer
+          # Generar con: docker exec crowdsec cscli bouncers add traefik-bouncer
+          crowdsecLapiKey: ${CROWDSEC_BOUNCER_KEY}
+          
+          # =====================
+          # APPSEC (WAF) Settings
+          # =====================
+          
+          # Habilitar AppSec (WAF)
+          crowdsecAppsecEnabled: true
+          
+          # Host del servicio AppSec
+          # Mismo contenedor, puerto 7422 (solo red interna Docker)
+          crowdsecAppsecHost: crowdsec:7422
+          
+          # Comportamiento ante fallo de AppSec
+          # - true: Bloquea request si AppSec no responde (más seguro)
+          # - false: Permite request si AppSec no responde
+          # ATENCIÓN: Si CrowdSec cae y esto es true, se bloquean TODOS los requests
+          crowdsecAppsecFailureBlock: true
+          
+          # Comportamiento si AppSec es inalcanzable
+          # Misma advertencia que arriba
+          crowdsecAppsecUnreachableBlock: true
+          
+          # Tamaño máximo del body a analizar (default: 10MB)
+          # crowdsecAppsecBodyLimit: 10485760
+          
+          # =====================
+          # Forwarded Headers
+          # =====================
+          
+          # IPs confiables para headers X-Forwarded-For
+          # Esto permite que CrowdSec vea la IP real del cliente
+          forwardedHeadersTrustedIPs:
+            - 10.0.0.0/8      # Private IP ranges
+            - 172.16.0.0/12   # Docker networks
+            - 192.168.0.0/16  # Private networks
+          
+          # Header a usar para la IP real del cliente
+          # forwardedHeadersCustomName: X-Forwarded-For
+
+# Ejemplo de uso en un router:
+# labels:
+#   - "traefik.http.routers.mi-app.middlewares=crowdsec@file"

@@ -1,0 +1,21 @@
+# CrowdSec Acquisition Configuration
+# https://docs.crowdsec.net/docs/next/data_sources/intro
+
+# Lectura de logs de Traefik desde Dokploy
+# Traefik en Dokploy escribe logs a: /etc/dokploy/traefik/dynamic/access.log
+# Montamos ese archivo en el contenedor de CrowdSec
+filenames:
+  - /var/log/traefik/access.log
+labels:
+  type: traefik
+
+---
+# AppSec Acquisition (WAF)
+# https://docs.crowdsec.net/docs/next/appsec/intro
+# Este componente escucha requests para análisis WAF
+source: appsec
+listen_addr: 0.0.0.0:7422
+appsec_configs:
+  - crowdsecurity/appsec-default
+labels:
+  type: appsec

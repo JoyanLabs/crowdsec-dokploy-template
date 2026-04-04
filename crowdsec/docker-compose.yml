@@ -1,0 +1,93 @@
+services:
+  crowdsec:
+    image: crowdsecurity/crowdsec:v1.7.7
+    container_name: crowdsec
+    restart: unless-stopped
+    networks:
+      - dokploy-network
+    environment:
+      COLLECTIONS: crowdsecurity/traefik crowdsecurity/appsec-virtual-patching crowdsecurity/appsec-generic-rules
+      BOUNCER_KEY_TRAEFIK: ${CROWDSEC_BOUNCER_KEY}
+      LOG_LEVEL: info
+    volumes:
+      # Configuración via bind mount (../../files porque docker-compose está en code/)
+      - ../../files/crowdsec/acquis.yaml:/etc/crowdsec/acquis.yaml:ro
+      # Logs de Traefik
+      - /etc/dokploy/traefik/dynamic/access.log:/var/log/traefik/access.log:ro
+      # Persistencia de datos
+      - crowdsec-db:/var/lib/crowdsec/data/
+      - crowdsec-config:/etc/crowdsec/
+    ports:
+      - 127.0.0.1:8080:8080
+      - 127.0.0.1:6060:6060
+    healthcheck:
+      test: [CMD, cscli, capi, status]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+        reservations:
+          cpus: "0.25"
+          memory: 128M
+
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    container_name: prometheus
+    restart: unless-stopped
+    networks:
+      - dokploy-network
+    volumes:
+      # Configuración via bind mount (../../files porque docker-compose está en code/)
+      - ../../files/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      # Persistencia de datos
+      - prometheus-data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=15d'
+      - '--web.enable-lifecycle'
+    ports:
+      - 127.0.0.1:9090:9090
+    depends_on:
+      - crowdsec
+
+  grafana:
+    image: grafana/grafana:10.4.0
+    container_name: grafana
+    restart: unless-stopped
+    networks:
+      - dokploy-network
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_SERVER_HTTP_ADDR: 0.0.0.0
+      GF_SERVER_HTTP_PORT: "9091"
+    volumes:
+      # Configuración via bind mount (../../files porque docker-compose está en code/)
+      - ../../files/grafana/datasources/datasource.yml:/etc/grafana/provisioning/datasources/datasource.yml:ro
+      # Persistencia de datos
+      - grafana-data:/var/lib/grafana
+    ports:
+      - 0.0.0.0:9091:9091
+    depends_on:
+      - prometheus
+
+volumes:
+  crowdsec-db:
+    driver: local
+  crowdsec-config:
+    driver: local
+  prometheus-data:
+    driver: local
+  grafana-data:
+    driver: local
+
+networks:
+  dokploy-network:
+    external: true
