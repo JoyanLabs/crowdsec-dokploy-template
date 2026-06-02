@@ -15,6 +15,33 @@ Esta guía te permite instalar CrowdSec con Traefik, Prometheus y Grafana en cua
 
 ## 🚀 Pasos de Instalación
 
+### ⚠️ Orden de ejecución (CRÍTICO)
+
+**Seguir los pasos en este orden exacto.** Si configurás CrowdSec antes que Traefik, los logs no van a fluir y vas a perder horas debugueando:
+
+```
+1. Configurar Traefik primero (accessLog + plugin + middleware)
+   ↓
+2. Reiniciar Traefik
+   ↓
+3. Recién ahí deployar CrowdSec
+   ↓
+4. Generar bouncer key
+   ↓
+5. Actualizar key en env vars + middleware
+   ↓
+6. Reiniciar CrowdSec
+   ↓
+7. Verificar que todo funciona
+   ↓
+8. Aplicar middleware crowdsec@file a las apps que querés proteger
+```
+
+**Por qué este orden:**
+- Traefik tiene que estar logueando ANTES de que CrowdSec intente leer los logs (si no, `metrics acquisition` muestra 0)
+- El plugin del bouncer tiene que estar cargado ANTES de que el middleware funcione
+- El middleware se referencia en el bouncer, pero se aplica DESPUÉS (a las apps de Conasin/Hogar/etc, no a CrowdSec)
+
 ### Paso 1: Crear aplicación Docker Compose en Dokploy
 
 1. En Dokploy UI, ir a **Applications → Create Application**
@@ -110,11 +137,39 @@ GRAFANA_ADMIN_USER=admin
 GRAFANA_ADMIN_PASSWORD=TU_PASSWORD_SEGURA_AQUI
 ```
 
+### Paso 3.5: Habilitar access logs en Traefik (REQUERIDO)
+
+**⚠️ Este paso es OBLIGATORIO y no estaba documentado en versiones anteriores del template.** Sin esto, CrowdSec no puede analizar las requests HTTP y todos los escenarios (brute force, path traversal, scanners, etc.) quedan inactivos. Solo funcionaría la reputación de IP del bouncer.
+
+En **Dokploy UI → Traefik → traefik.yml**, agregar ANTES del bloque `experimental:`:
+
+```yaml
+accessLog:
+  filePath: /etc/dokploy/traefik/dynamic/access.log
+  format: json
+  bufferingSize: 100
+  filters:
+    retryAttempts: true
+    minDuration: 10ms
+```
+
+**Explicación de cada campo:**
+
+| Campo | Por qué |
+|---|---|
+| `filePath` | Tiene que matchear el bind-mount del `docker-compose.yml`. **No crear el archivo a mano** — Traefik lo crea solo al primer log. |
+| `format: json` | **Crítico.** CrowdSec NO parsea el formato default (CLF). Sin JSON, los logs son líneas de texto inútiles. |
+| `bufferingSize: 100` | Performance. Traefik acumula 100 líneas en memoria antes de flushear al disco. |
+| `filters.retryAttempts: true` | Loguea requests que requirieron retry (útil para detectar issues de backend). |
+| `filters.minDuration: 10ms` | No loguea requests que terminaron en <10ms. Reduce ruido de healthchecks. |
+
+> **Por qué se documenta acá:** Traefik no loguea access logs por default. Quien configura CrowdSec contra Traefik descubre esto recién cuando ve que `cscli metrics show acquisition parsers` muestra 0 líneas leídas.
+
 ### Paso 4: Configurar Traefik (en este servidor)
 
 #### 4.1 Habilitar plugin en traefik.yml
 
-En **Dokploy UI → Traefik**, editar `traefik.yml` y agregar al final:
+En **Dokploy UI → Traefik**, editar `traefik.yml` y agregar al final (después del bloque `accessLog:` del Paso 3.5):
 
 ```yaml
 experimental:
@@ -231,6 +286,120 @@ O desde **Dokploy UI → Tu App → Domains → Middlewares**, agregar `crowdsec
    - Usar ID: `18283` (CrowdSec Overview)
    - Seleccionar datasource: **Prometheus**
 
+### Paso 12: Verificación completa con cscli
+
+Después del deploy, correr este set de comandos para confirmar que todo está OK capa por capa. Si algo falla, sabés en qué capa está el problema.
+
+#### 12.1 Smoke tests (¿el servicio vive?)
+
+```bash
+# Versión y LAPI
+docker exec crowdsec cscli version
+docker exec crowdsec cscli lapi status
+# Esperado: "Local API is up"
+
+# Containers corriendo
+docker ps | grep -E 'crowdsec|prometheus|grafana'
+# Esperado: 3 contenedores "Up", crowdsec "Up (healthy)"
+```
+
+#### 12.2 Capas de protección instaladas
+
+```bash
+# Colecciones (deberían estar las 3 declaradas + sus dependencias)
+docker exec crowdsec cscli collections list
+# Esperado: traefik, appsec-virtual-patching, appsec-generic-rules, + base-http-scenarios, http-cve, etc.
+
+# Escenarios (reglas de detección)
+docker exec crowdsec cscli scenarios list
+# Esperado: ~50+ escenarios habilitados
+
+# Parsers
+docker exec crowdsec cscli parsers list
+# Esperado: traefik-logs, http-logs, sshd-logs, etc.
+```
+
+#### 12.3 ¿Está leyendo los logs? (TEST CRÍTICO)
+
+```bash
+# Hacer un par de requests primero
+curl -I https://<app-tuya>/
+
+# Verificar acquisition
+docker exec crowdsec cscli metrics show acquisition parsers
+# Esperado: "Lines read" > 0, "Lines parsed" > 0
+# Si todo es 0 → accessLog no está bien configurado (ver Paso 3.5)
+```
+
+#### 12.4 AppSec (WAF) funcionando
+
+```bash
+# Verificar que AppSec escucha
+docker exec crowdsec netstat -tlnp | grep 7422
+# Esperado: ":7422 LISTEN"
+
+# Métricas de AppSec
+docker exec crowdsec cscli metrics show appsec
+# Esperado: "Appsec rules loaded: <N>", "Appsec requests processed" creciendo
+```
+
+**Test funcional del WAF** (todos deben dar 403):
+```bash
+curl -I "https://<app>/?id=1' OR '1'='1"    # SQLi
+curl -I "https://<app>/../../../../etc/passwd"  # Path traversal
+curl -I "https://<app>/?q=<script>alert(1)</script>"  # XSS
+```
+
+#### 12.5 Bouncer Traefik registrado
+
+```bash
+docker exec crowdsec cscli bouncers list
+# Esperado: traefik-bouncer con "Valid: ✔" y "Last API pull" reciente
+# Si está vacío → la key no se aplicó en el middleware de Traefik
+```
+
+#### 12.6 IP Reputation (blocklist community)
+
+```bash
+# Blocklist community de CrowdSec
+docker exec crowdsec cscli decisions list --origin CAPI
+
+# Decisiones totales activas (combinadas)
+docker exec crowdsec cscli decisions list
+```
+
+#### 12.7 Test end-to-end (forzar una alerta local)
+
+```bash
+# Disparar escenario de probing con muchos requests a paths sensibles
+for i in {1..30}; do
+  curl -s -o /dev/null "https://<app>/wp-admin.php?test=$i"
+  curl -s -o /dev/null "https://<app>/.env?test=$i"
+  curl -s -o /dev/null "https://<app>/config.php?test=$i"
+done
+
+# Esperar 1-2 minutos y revisar
+docker exec crowdsec cscli alerts list
+# Esperado: alertas de http-probing, http-bad-user-agent, etc.
+
+# Ver decisiones activas (tu IP de test debería aparecer)
+docker exec crowdsec cscli decisions list
+
+# Limpiar la decisión de test
+docker exec crowdsec cscli decisions delete --ip <tu-ip>
+```
+
+#### 12.8 Tabla de diagnóstico rápido
+
+| Síntoma | Causa probable | Dónde mirar |
+|---|---|---|
+| `lapi status` falla | Container crowdsec no arrancó | `docker logs crowdsec` |
+| `bouncers list` vacío | Key mal en el middleware, o Traefik no se reinició | `crowdsec.yml` en Traefik |
+| `metrics acquisition` todo en 0 | accessLog no configurado, o path no matchea | Paso 3.5 |
+| `metrics appsec` todo en 0 | AppSec no escucha en 7422 | `acquis.yaml` en `files/crowdsec/` |
+| `collections list` vacío | No hay red saliente (¿firewall bloqueando GitHub?) | `cscli hub status` |
+| `decisions list --origin CAPI` siempre vacío | Rate limit o CAPI no accesible | `docker logs crowdsec \| grep capi` |
+
 ## 🔧 Troubleshooting
 
 ### Error: "appsecQuery:unreachable"
@@ -258,17 +427,83 @@ docker network connect dokploy-network dokploy-traefik
 # O reiniciar Traefik desde Dokploy UI
 ```
 
-### Error: "is a directory"
+### Error: "is a directory" en el bind-mount
 
-**Causa:** Docker creó un directorio en lugar de archivo
+**Causa:** Docker "memoriza" el tipo de archivo al crear el container. Si el path del host era directorio cuando arrancó, sigue mostrando directorio aunque lo borres y crees un archivo.
+
+**Aplica a:**
+- `/etc/dokploy/traefik/dynamic/access.log` (si alguien lo creó como carpeta antes de que Traefik arranque)
+- `/var/lib/dokploy/compose/TU-APP/files/crowdsec/acquis.yaml` (si el path padre no existía)
 
 **Solución:**
 ```bash
-# Borrar y recrear el archivo
-rm -rf /var/lib/dokploy/compose/TU-APP/files/crowdsec/acquis.yaml
-cat > /var/lib/dokploy/compose/TU-APP/files/crowdsec/acquis.yaml << 'EOF'
-# ... contenido ...
-EOF
+# 1. Borrar el directorio mal creado en el host
+rm -rf /path/al/directorio/problemático
+
+# 2. NO crear el archivo a mano si es un log (dejar que Traefik lo cree)
+#    Para archivos de config (acquis.yaml, etc.), crearlos con touch/heredoc
+
+# 3. CRÍTICO: --force-recreate el container para que Docker re-monte el bind
+cd /var/lib/dokploy/compose/TU-APP/code/
+docker compose -p <APP-NAME> -f crowdsec/docker-compose.yml up -d --force-recreate crowdsec
+
+# 4. Verificar que el container ahora ve un archivo (no directorio)
+docker exec crowdsec ls -la /var/log/traefik/access.log
+# Esperado: -rw-r--r-- (archivo), NO drwxr-xr-x (directorio)
+```
+
+**Por qué pasa:** El paso de Traefik (`accessLog`) crea el archivo automáticamente. Pero si vos lo creaste antes como directorio, Traefik intenta escribir adentro y rompe. Y aunque borres el directorio después, el container crowdsec ya tiene el bind-mount cacheado como directorio. Solo `--force-recreate` lo refresca.
+
+### Error: contenedor crowdsec "unhealthy" con FailingStreak creciente
+
+**Síntoma:**
+```
+docker inspect crowdsec --format='{{json .State.Health}}' | jq
+# Output: "Status": "unhealthy", "FailingStreak": 157
+# Log: "cscli capi status: failed to authenticate to Central API (CAPI): API error: Forbidden"
+```
+
+**Causa:** El healthcheck default usaba `cscli capi status`, que llama al Central API de CrowdSec cada 30 segundos. CrowdSec desplegó rate limiting en CAPI en diciembre 2025, y el polling constante del healthcheck banea la IP del server por 1h. Esto causa el 403 Forbidden.
+
+**Solución:** Cambiar el healthcheck a algo local que no requiera red externa. La línea exacta en el `crowdsec/docker-compose.yml`:
+
+```yaml
+# Healthcheck valida el LAPI local (sin red externa).
+# Usar `cscli capi status` triggerea rate limit en CAPI y 403 bans (ver netbirdio/netbird#5944).
+healthcheck:
+  test: ["CMD-SHELL", "cscli lapi status || exit 1"]
+  interval: 30s
+  timeout: 10s
+  retries: 3
+  start_period: 40s
+```
+
+Una vez aplicado el fix, esperar ~1 hora para que CAPI levante el ban actual de la IP.
+
+**Refs:**
+- [netbirdio/netbird#5944](https://github.com/netbirdio/netbird/issues/5944) — mismo error
+- [CrowdSec blog: rate limiting en CAPI](https://www.crowdsec.net/blog/introducing-rate-limiting-crowdsec-central-api)
+
+### Error: "plugin: unknown plugin type: bouncer" en logs de Traefik
+
+**Causa:** El plugin de CrowdSec no se descargó/compiló al boot de Traefik. Traefik solo descarga plugins en el primer arranque con la config nueva.
+
+**Solución:**
+```bash
+# 1. Full restart del container Traefik (no solo reload)
+docker restart dokploy-traefik
+# (o el nombre que tenga tu container de traefik)
+
+# 2. Esperar 60-90s (descarga + compilación del plugin desde GitHub)
+
+# 3. Verificar que cargó
+docker logs dokploy-traefik 2>&1 | grep -iE "bouncer|plugin" | tail -10
+# Esperado: línea de "plugin loaded" o similar
+# Si sigue "unknown plugin type" → el container no tiene salida a github.com
+
+# 4. Verificar conectividad desde el container de Traefik
+docker exec dokploy-traefik wget -qO- --timeout=5 https://github.com 2>&1 | head -3
+# Si falla → firewall o proxy bloqueando
 ```
 
 ### Grafana no accesible via NetBird
@@ -321,16 +556,20 @@ ports:
 ## ✅ Checklist
 
 - [ ] Aplicación Docker Compose creada en Dokploy
-- [ ] Archivos de configuración creados en `files/`
-- [ ] Variables de entorno configuradas
-- [ ] Plugin habilitado en Traefik
-- [ ] Middleware crowdsec.yml creado
-- [ ] Primer deploy exitoso
+- [ ] Archivos de configuración creados en `files/` (acquis, prometheus, datasource)
+- [ ] Variables de entorno configuradas (Bouncer key + Grafana)
+- [ ] **accessLog habilitado en Traefik** (Paso 3.5) ← común olvidar
+- [ ] Plugin bouncer habilitado en Traefik (Paso 4.1)
+- [ ] Middleware crowdsec.yml creado en Traefik File System
+- [ ] Traefik reiniciado
+- [ ] Primer deploy exitoso (3 contenedores Up, crowdsec healthy)
 - [ ] Bouncer key generada
-- [ ] Key actualizada en variables y middleware
-- [ ] Servicios reiniciados
-- [ ] Prueba de bloqueo exitosa (403 en .env)
-- [ ] Middleware aplicado a servicios
+- [ ] Key actualizada en env vars + middleware
+- [ ] App + Traefik reiniciados
+- [ ] `cscli metrics show acquisition parsers` muestra Lines read > 0
+- [ ] `cscli bouncers list` muestra traefik-bouncer
+- [ ] `curl -I https://<app>/.env` → 403 ✓
+- [ ] Middleware crowdsec@file aplicado a los servicios a proteger
 - [ ] Grafana accesible via NetBird
 
 ---
